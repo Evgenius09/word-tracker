@@ -159,8 +159,9 @@ async function notify(){
  const events=[];
  if(Array.isArray(month.expenses)&&month.expenses.some(e=>e&&e.date===today&&Number(e.amount)>Number(e.paid)&&e.type!=='goal'&&e.type!=='limit'))events.push(['payment','Сегодня есть запланированные платежи. Проверь личные финансы в Ferro.']);
  if(Array.isArray(month.expenses)&&month.expenses.some(e=>e&&e.type==='limit'&&Number(e.paid)>=Number(e.amount)&&Number(e.amount)>0))events.push(['limit','Достигнут месячный лимит расходов. Проверь личные финансы в Ferro.']);
+ if(Array.isArray(month.expenses)&&month.expenses.some(e=>e&&e.type==='goal'&&Number(e.amount)>0&&Number(e.paid)>=Number(e.amount)))events.push(['goal','Одна из личных финансовых целей достигнута. Проверь Ferro.']);
  for(const [kind,message] of events){
- const event=(kind==='limit'?today.slice(0,7):today)+':'+kind;
+ const event=(['limit','goal'].includes(kind)?today.slice(0,7):today)+':'+kind;
  if(db.prepare('SELECT 1 FROM notification_log WHERE uid=? AND event=?').get(uid,event))continue;
  try{const response=await fetch('https://api.telegram.org/bot'+botToken+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:uid,text:message}),signal:AbortSignal.timeout(10000)});if(response.ok&&(await response.json()).ok)db.prepare('INSERT OR IGNORE INTO notification_log VALUES(?,?)').run(uid,event)}catch{console.error('Telegram notification delivery failed')}
  }
