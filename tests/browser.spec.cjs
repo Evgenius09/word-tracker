@@ -30,6 +30,7 @@ test('backup round trip '+viewport.width,async({page})=>{
 await page.setViewportSize(viewport);
 await page.goto(pathToFileURL(path.resolve('index.html')).href);
 await page.locator('#money').fill('4321');
+await page.locator('#export').evaluate(el=>{for(let p=el.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true});
 const pending=page.waitForEvent('download');await page.locator('#export').click();const download=await pending;const file=await download.path();
 await page.locator('#money').fill('99');
 page.on('dialog',d=>d.accept());
