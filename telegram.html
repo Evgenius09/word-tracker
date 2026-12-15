@@ -19,5 +19,6 @@ $('add').onsubmit=async e=>{e.preventDefault();if(busy)return;busy=true;try{cons
 $('refresh').onclick=async()=>{if(busy)return;try{await load();status('Обновлено')}catch(e){status(e.message)}};
 $('invite').onclick=async()=>{try{$('code').value=(await api('invite','POST')).code;status('Код действует 24 часа')}catch(e){status(e.message)}};
 $('joinButton').onclick=async()=>{try{await api('join','POST',undefined,{'x-invite-code':$('joinCode').value.trim()});$('joinCode').value='';await start()}catch(e){status(e.message)}};
+setInterval(async()=>{if(busy||document.querySelector('main').hidden||document.hidden)return;busy=true;try{await load();status('Синхронизировано')}catch(e){status(e.message);if(e.message==='HTTP 401'||e.message==='HTTP 403'){items=[];render();document.querySelector('main').hidden=true;$('owner').hidden=true;$('join').hidden=false}}finally{busy=false}},15000);
 start();
 </script></html>
