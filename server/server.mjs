@@ -9,6 +9,7 @@ const dir=process.env.DATA_DIR||'./data';mkdirSync(dir,{recursive:true});
 const db=new DatabaseSync(resolve(dir,'tracker.sqlite'));db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL)');
 db.exec('CREATE TABLE IF NOT EXISTS scoped_snapshots (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)');
 db.exec("CREATE TABLE IF NOT EXISTS members (uid TEXT PRIMARY KEY, role TEXT NOT NULL); CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
+db.exec("CREATE TABLE IF NOT EXISTS household_members (uid TEXT PRIMARY KEY, household TEXT NOT NULL); CREATE TABLE IF NOT EXISTS household_invites (hash TEXT PRIMARY KEY, household TEXT NOT NULL, expires INTEGER NOT NULL)");
 const digest=s=>createHash('sha256').update(s).digest();
 const botToken=process.env.TELEGRAM_BOT_TOKEN||'';
 const allowedIds=new Set((process.env.TELEGRAM_ALLOWED_IDS||'').split(',').map(s=>s.trim()).filter(s=>/^\d+$/.test(s)));
@@ -34,7 +35,7 @@ const auth=req=>{
  const value=req.headers.authorization||'';
  if(timingSafeEqual(digest(value),digest('Bearer '+token)))return 'legacy';
  const id=value.startsWith('Telegram ')&&telegramAuth(value.slice(9));
- return id&&(allowedIds.has(id)||db.prepare('SELECT uid FROM members WHERE uid=?').get(id))?'personal:'+id:false;
+ return id&&(allowedIds.has(id)||db.prepare('SELECT uid FROM household_members WHERE uid=?').get(id))?'personal:'+id:false;
 };
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 // Global limits deliberately do not trust proxy-supplied IP headers.
@@ -60,11 +61,12 @@ if(path==='/'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'text/html;
 const raw=req.headers.authorization||'';
 const uid=raw.startsWith('Telegram ')&&telegramAuth(raw.slice(9));
 const owner=uid&&allowedIds.has(uid);
+const household=uid&&(owner?uid:db.prepare('SELECT household FROM household_members WHERE uid=?').get(uid)?.household);
 if(path==='/api/invite'&&req.method==='POST'){
  if(!owner)return json(res,403,{error:'forbidden'});
  const code=randomBytes(24).toString('hex');
- db.prepare('DELETE FROM invites WHERE expires<?').run(Date.now());
- db.prepare('INSERT INTO invites VALUES(?,?)').run(digest(code).toString('hex'),Date.now()+86400000);
+ db.prepare('DELETE FROM household_invites WHERE expires<?').run(Date.now());
+ db.prepare('INSERT INTO household_invites VALUES(?,?,?)').run(digest(code).toString('hex'),uid,Date.now()+86400000);
  return json(res,200,{code});
 }
 if(path==='/api/join'&&req.method==='POST'){
@@ -73,11 +75,25 @@ if(path==='/api/join'&&req.method==='POST'){
  if(typeof code!=='string'||!/^[a-f0-9]{48}$/.test(code))return json(res,400,{error:'invalid_invite'});
  db.exec('BEGIN IMMEDIATE');
  try{
- const result=db.prepare('DELETE FROM invites WHERE hash=? AND expires>=?').run(digest(code).toString('hex'),Date.now());
+ const hash=digest(code).toString('hex');
+ const invitation=db.prepare('SELECT household FROM household_invites WHERE hash=? AND expires>=?').get(hash,Date.now());
+ if(owner||household||!invitation){db.exec('ROLLBACK');return json(res,403,{error:'invalid_invite'})}
+ const result=db.prepare('DELETE FROM household_invites WHERE hash=?').run(hash);
  if(!result.changes){db.exec('ROLLBACK');return json(res,403,{error:'invalid_invite'})}
- db.prepare("INSERT OR IGNORE INTO members VALUES(?,'partner')").run(uid);
+ db.prepare('INSERT INTO household_members VALUES(?,?)').run(uid,invitation.household);
  db.exec('COMMIT');return json(res,200,{ok:true});
  }catch(e){db.exec('ROLLBACK');throw e}
+}
+if(path==='/api/members'&&req.method==='GET'){
+ if(!owner)return json(res,403,{error:'forbidden'});
+ return json(res,200,{members:db.prepare('SELECT uid FROM household_members WHERE household=?').all(uid)});
+}
+if(path==='/api/members'&&req.method==='DELETE'){
+ if(!owner)return json(res,403,{error:'forbidden'});
+ const target=req.headers['x-member-id'];
+ if(typeof target!=='string'||!/^\d+$/.test(target))return json(res,400,{error:'invalid_member'});
+ db.prepare('DELETE FROM household_members WHERE uid=? AND household=?').run(target,uid);
+ return json(res,200,{ok:true});
 }
 if(path==='/api/me'&&req.method==='GET'){
  if(!uid||!auth(req))return json(res,401,{error:'unauthorized'});
@@ -86,7 +102,7 @@ if(path==='/api/me'&&req.method==='GET'){
 if(path!=='/api/snapshot'&&path!=='/api/family')return json(res,404,{error:'not_found'});
 let scope=auth(req);
 if(!scope){if(limited('failed_auth',30,60000)){res.setHeader('Retry-After','60');return json(res,429,{error:'rate_limited'})}return json(res,401,{error:'unauthorized'})}
-if(path==='/api/family'){if(!uid||scope==='legacy')return json(res,403,{error:'forbidden'});scope='family:default'}
+if(path==='/api/family'){if(!uid||scope==='legacy')return json(res,403,{error:'forbidden'});if(!household)return json(res,403,{error:'forbidden'});scope='family:'+household}
 const current=()=>scope==='legacy'?db.prepare('SELECT revision,payload FROM snapshots WHERE id=1').get():db.prepare('SELECT revision,payload FROM scoped_snapshots WHERE scope=?').get(scope);
 if(req.method==='GET'){const row=current();return json(res,200,row?{revision:row.revision,data:JSON.parse(row.payload)}:{revision:0,data:null})}
 if(req.method!=='PUT')return json(res,405,{error:'method_not_allowed'});
@@ -95,6 +111,6 @@ let chunks=[],size=0;for await(const chunk of req){size+=chunk.length;if(size>5*
 let body;try{body=JSON.parse(Buffer.concat(chunks).toString())}catch{return json(res,400,{error:'invalid_json'})}
 if(!body||!Number.isSafeInteger(body.revision)||body.revision<0||!body.data||body.data.version!==3||!body.data.months||typeof body.data.months!=='object'||Array.isArray(body.data.months)||!record(body.data.settings)||Object.keys(body.data.settings).some(k=>!k.startsWith('tracker-')))return json(res,400,{error:'invalid_snapshot'});
 const payload=JSON.stringify(body.data);
-db.exec('BEGIN IMMEDIATE');try{const revision=current()?.revision||0;if(revision!==body.revision){db.exec('ROLLBACK');return json(res,409,{error:'conflict',revision})}if(scope==='legacy')db.prepare('INSERT INTO snapshots VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(revision+1,payload);else db.prepare('INSERT INTO scoped_snapshots VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(scope,revision+1,payload);db.exec('COMMIT');return json(res,200,{revision:revision+1})}catch(e){db.exec('ROLLBACK');throw e}
+db.exec('BEGIN IMMEDIATE');try{if(uid&&!auth(req)){db.exec('ROLLBACK');return json(res,403,{error:'forbidden'})}const revision=current()?.revision||0;if(revision!==body.revision){db.exec('ROLLBACK');return json(res,409,{error:'conflict',revision})}if(scope==='legacy')db.prepare('INSERT INTO snapshots VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(revision+1,payload);else db.prepare('INSERT INTO scoped_snapshots VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(scope,revision+1,payload);db.exec('COMMIT');return json(res,200,{revision:revision+1})}catch(e){db.exec('ROLLBACK');throw e}
 }catch(e){console.error(e.message);if(!res.headersSent)json(res,500,{error:'internal'});else res.end()}
 });server.listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1');
