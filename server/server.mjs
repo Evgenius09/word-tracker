@@ -1,6 +1,6 @@
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
-import {createHash,timingSafeEqual} from 'node:crypto';
+import {createHash,createHmac,timingSafeEqual} from 'node:crypto';
 import {mkdirSync,readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 const token=process.env.TRACKER_TOKEN;
@@ -8,7 +8,31 @@ if(!token||token.length<32)throw Error('Set TRACKER_TOKEN to a random secret of 
 const dir=process.env.DATA_DIR||'./data';mkdirSync(dir,{recursive:true});
 const db=new DatabaseSync(resolve(dir,'tracker.sqlite'));db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL)');
 const digest=s=>createHash('sha256').update(s).digest();
-const auth=req=>timingSafeEqual(digest(req.headers.authorization||''),digest('Bearer '+token));
+const botToken=process.env.TELEGRAM_BOT_TOKEN||'';
+const allowedIds=new Set((process.env.TELEGRAM_ALLOWED_IDS||'').split(',').map(s=>s.trim()).filter(s=>/^\d+$/.test(s)));
+function telegramAuth(raw){
+ if(!botToken||!allowedIds.size||!raw||raw.length>12000)return false;
+ try{
+ const params=new URLSearchParams(raw);
+ if(new Set(params.keys()).size!==[...params.keys()].length)return false;
+ const hash=params.get('hash');
+ if(!hash||!/^[a-f0-9]{64}$/.test(hash))return false;
+ params.delete('hash');
+ const check=[...params.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+'='+v).join('\n');
+ const secret=createHmac('sha256','WebAppData').update(botToken).digest();
+ const expected=createHmac('sha256',secret).update(check).digest();
+ if(!timingSafeEqual(Buffer.from(hash,'hex'),expected))return false;
+ const date=Number(params.get('auth_date')),now=Math.floor(Date.now()/1000);
+ if(!Number.isSafeInteger(date)||date>now+30||now-date>3600)return false;
+ const user=JSON.parse(params.get('user'));
+ return Number.isSafeInteger(user?.id)&&allowedIds.has(String(user.id));
+ }catch{return false}
+}
+const auth=req=>{
+ const value=req.headers.authorization||'';
+ return timingSafeEqual(digest(value),digest('Bearer '+token))||
+ (value.startsWith('Telegram ')&&telegramAuth(value.slice(9)));
+};
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 // Global limits deliberately do not trust proxy-supplied IP headers.
 const windows=new Map();
