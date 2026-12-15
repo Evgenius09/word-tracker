@@ -10,19 +10,35 @@ const db=new DatabaseSync(resolve(dir,'tracker.sqlite'));db.exec('PRAGMA journal
 const digest=s=>createHash('sha256').update(s).digest();
 const auth=req=>timingSafeEqual(digest(req.headers.authorization||''),digest('Bearer '+token));
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
-const server=http.createServer(async(req,res)=>{
+// Global limits deliberately do not trust proxy-supplied IP headers.
+const windows=new Map();
+function limited(key,max,ms){
+ const now=Date.now();let w=windows.get(key);
+ if(!w||now>=w.until){w={count:0,until:now+ms};windows.set(key,w)}
+ return ++w.count>max;
+}
+const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+const server=http.createServer({requestTimeout:30000,headersTimeout:10000,maxHeaderSize:16384},async(req,res)=>{
+res.setHeader('X-Content-Type-Options','nosniff');
+res.setHeader('Referrer-Policy','no-referrer');
+res.setHeader('X-Frame-Options','DENY');
+res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()');
+res.setHeader('Content-Security-Policy',"object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+if(limited('all',600,60000)){res.setHeader('Retry-After','60');return json(res,429,{error:'rate_limited'})}
+
 try{
 const path=new URL(req.url,'http://localhost').pathname;
 if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true});
 if(path==='/'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'});return res.end(readFileSync(new URL('../index.html',import.meta.url)))}
 if(path!=='/api/snapshot')return json(res,404,{error:'not_found'});
-if(!auth(req))return json(res,401,{error:'unauthorized'});
+if(!auth(req)){if(limited('failed_auth',30,60000)){res.setHeader('Retry-After','60');return json(res,429,{error:'rate_limited'})}return json(res,401,{error:'unauthorized'})}
 const current=()=>db.prepare('SELECT revision,payload FROM snapshots WHERE id=1').get();
 if(req.method==='GET'){const row=current();return json(res,200,row?{revision:row.revision,data:JSON.parse(row.payload)}:{revision:0,data:null})}
 if(req.method!=='PUT')return json(res,405,{error:'method_not_allowed'});
+if(!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']||''))return json(res,415,{error:'unsupported_media_type'});
 let chunks=[],size=0;for await(const chunk of req){size+=chunk.length;if(size>5*1024*1024){json(res,413,{error:'too_large'});return}chunks.push(chunk)}
 let body;try{body=JSON.parse(Buffer.concat(chunks).toString())}catch{return json(res,400,{error:'invalid_json'})}
-if(!body||!Number.isSafeInteger(body.revision)||body.revision<0||!body.data||body.data.version!==3||!body.data.months||typeof body.data.months!=='object'||Array.isArray(body.data.months))return json(res,400,{error:'invalid_snapshot'});
+if(!body||!Number.isSafeInteger(body.revision)||body.revision<0||!body.data||body.data.version!==3||!body.data.months||typeof body.data.months!=='object'||Array.isArray(body.data.months)||!record(body.data.settings)||Object.keys(body.data.settings).some(k=>!k.startsWith('tracker-')))return json(res,400,{error:'invalid_snapshot'});
 const payload=JSON.stringify(body.data);
 db.exec('BEGIN IMMEDIATE');try{const revision=current()?.revision||0;if(revision!==body.revision){db.exec('ROLLBACK');return json(res,409,{error:'conflict',revision})}db.prepare('INSERT INTO snapshots VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(revision+1,payload);db.exec('COMMIT');return json(res,200,{revision:revision+1})}catch(e){db.exec('ROLLBACK');throw e}
 }catch(e){console.error(e.message);if(!res.headersSent)json(res,500,{error:'internal'});else res.end()}
