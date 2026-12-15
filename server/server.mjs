@@ -1,6 +1,6 @@
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
-import {createHash,createHmac,timingSafeEqual} from 'node:crypto';
+import {createHash,createHmac,timingSafeEqual,randomBytes} from 'node:crypto';
 import {mkdirSync,readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 const token=process.env.TRACKER_TOKEN;
@@ -8,11 +8,12 @@ if(!token||token.length<32)throw Error('Set TRACKER_TOKEN to a random secret of 
 const dir=process.env.DATA_DIR||'./data';mkdirSync(dir,{recursive:true});
 const db=new DatabaseSync(resolve(dir,'tracker.sqlite'));db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL)');
 db.exec('CREATE TABLE IF NOT EXISTS scoped_snapshots (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)');
+db.exec("CREATE TABLE IF NOT EXISTS members (uid TEXT PRIMARY KEY, role TEXT NOT NULL); CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
 const digest=s=>createHash('sha256').update(s).digest();
 const botToken=process.env.TELEGRAM_BOT_TOKEN||'';
 const allowedIds=new Set((process.env.TELEGRAM_ALLOWED_IDS||'').split(',').map(s=>s.trim()).filter(s=>/^\d+$/.test(s)));
 function telegramAuth(raw){
- if(!botToken||!allowedIds.size||!raw||raw.length>12000)return false;
+ if(!botToken||!raw||raw.length>12000)return false;
  try{
  const params=new URLSearchParams(raw);
  if(new Set(params.keys()).size!==[...params.keys()].length)return false;
@@ -26,14 +27,14 @@ function telegramAuth(raw){
  const date=Number(params.get('auth_date')),now=Math.floor(Date.now()/1000);
  if(!Number.isSafeInteger(date)||date>now+30||now-date>3600)return false;
  const user=JSON.parse(params.get('user'));
- return Number.isSafeInteger(user?.id)&&allowedIds.has(String(user.id))?String(user.id):false;
+ return Number.isSafeInteger(user?.id)?String(user.id):false;
  }catch{return false}
 }
 const auth=req=>{
  const value=req.headers.authorization||'';
  if(timingSafeEqual(digest(value),digest('Bearer '+token)))return 'legacy';
  const id=value.startsWith('Telegram ')&&telegramAuth(value.slice(9));
- return id?'personal:'+id:false;
+ return id&&(allowedIds.has(id)||db.prepare('SELECT uid FROM members WHERE uid=?').get(id))?'personal:'+id:false;
 };
 const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 // Global limits deliberately do not trust proxy-supplied IP headers.
@@ -56,9 +57,36 @@ try{
 const path=new URL(req.url,'http://localhost').pathname;
 if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true});
 if(path==='/'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'});return res.end(readFileSync(new URL('../index.html',import.meta.url)))}
-if(path!=='/api/snapshot')return json(res,404,{error:'not_found'});
-const scope=auth(req);
+const raw=req.headers.authorization||'';
+const uid=raw.startsWith('Telegram ')&&telegramAuth(raw.slice(9));
+const owner=uid&&allowedIds.has(uid);
+if(path==='/api/invite'&&req.method==='POST'){
+ if(!owner)return json(res,403,{error:'forbidden'});
+ const code=randomBytes(24).toString('hex');
+ db.prepare('DELETE FROM invites WHERE expires<?').run(Date.now());
+ db.prepare('INSERT INTO invites VALUES(?,?)').run(digest(code).toString('hex'),Date.now()+86400000);
+ return json(res,200,{code});
+}
+if(path==='/api/join'&&req.method==='POST'){
+ if(!uid)return json(res,401,{error:'unauthorized'});
+ const code=req.headers['x-invite-code'];
+ if(typeof code!=='string'||!/^[a-f0-9]{48}$/.test(code))return json(res,400,{error:'invalid_invite'});
+ db.exec('BEGIN IMMEDIATE');
+ try{
+ const result=db.prepare('DELETE FROM invites WHERE hash=? AND expires>=?').run(digest(code).toString('hex'),Date.now());
+ if(!result.changes){db.exec('ROLLBACK');return json(res,403,{error:'invalid_invite'})}
+ db.prepare("INSERT OR IGNORE INTO members VALUES(?,'partner')").run(uid);
+ db.exec('COMMIT');return json(res,200,{ok:true});
+ }catch(e){db.exec('ROLLBACK');throw e}
+}
+if(path==='/api/me'&&req.method==='GET'){
+ if(!uid||!auth(req))return json(res,401,{error:'unauthorized'});
+ return json(res,200,{id:uid,role:owner?'owner':'partner'});
+}
+if(path!=='/api/snapshot'&&path!=='/api/family')return json(res,404,{error:'not_found'});
+let scope=auth(req);
 if(!scope){if(limited('failed_auth',30,60000)){res.setHeader('Retry-After','60');return json(res,429,{error:'rate_limited'})}return json(res,401,{error:'unauthorized'})}
+if(path==='/api/family'){if(!uid||scope==='legacy')return json(res,403,{error:'forbidden'});scope='family:default'}
 const current=()=>scope==='legacy'?db.prepare('SELECT revision,payload FROM snapshots WHERE id=1').get():db.prepare('SELECT revision,payload FROM scoped_snapshots WHERE scope=?').get(scope);
 if(req.method==='GET'){const row=current();return json(res,200,row?{revision:row.revision,data:JSON.parse(row.payload)}:{revision:0,data:null})}
 if(req.method!=='PUT')return json(res,405,{error:'method_not_allowed'});
