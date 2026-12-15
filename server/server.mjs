@@ -106,6 +106,19 @@ if(path==='/api/me'&&req.method==='GET'){
  if(!uid||!auth(req))return json(res,401,{error:'unauthorized'});
  return json(res,200,{id:uid,role:owner?'owner':'partner'});
 }
+if(path==='/api/migrate-legacy'&&req.method==='POST'){
+ if(!owner)return json(res,403,{error:'forbidden'});
+ const proof=req.headers['x-legacy-token'];
+ if(typeof proof!=='string'||!timingSafeEqual(digest(proof),digest(token)))return json(res,403,{error:'forbidden'});
+ db.exec('BEGIN IMMEDIATE');
+ try{
+ const source=db.prepare('SELECT payload FROM snapshots WHERE id=1').get();
+ if(!source){db.exec('ROLLBACK');return json(res,404,{error:'no_legacy_data'})}
+ if(db.prepare('SELECT 1 FROM scoped_snapshots WHERE scope=?').get('personal:'+uid)){db.exec('ROLLBACK');return json(res,409,{error:'personal_data_exists'})}
+ db.prepare('INSERT INTO scoped_snapshots VALUES(?,?,?)').run('personal:'+uid,1,source.payload);
+ db.exec('COMMIT');return json(res,200,{ok:true,revision:1});
+ }catch(e){db.exec('ROLLBACK');throw e}
+}
 if(path!=='/api/snapshot'&&path!=='/api/family')return json(res,404,{error:'not_found'});
 let scope=auth(req);
 if(!scope){if(limited('failed_auth',30,60000)){res.setHeader('Retry-After','60');return json(res,429,{error:'rate_limited'})}return json(res,401,{error:'unauthorized'})}
