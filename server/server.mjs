@@ -102,6 +102,12 @@ if(path==='/api/members'&&req.method==='DELETE'){
  db.prepare('DELETE FROM household_members WHERE uid=? AND household=?').run(target,uid);
  return json(res,200,{ok:true});
 }
+if(path==='/api/draft-key'&&req.method==='GET'){
+ if(!uid||!auth(req))return json(res,401,{error:'unauthorized'});
+ db.exec('CREATE TABLE IF NOT EXISTS draft_keys (uid TEXT PRIMARY KEY, secret TEXT NOT NULL)');
+ db.prepare('INSERT OR IGNORE INTO draft_keys VALUES(?,?)').run(uid,randomBytes(32).toString('hex'));
+ return json(res,200,{key:db.prepare('SELECT secret FROM draft_keys WHERE uid=?').get(uid).secret});
+}
 if(path==='/api/me'&&req.method==='GET'){
  if(!uid||!auth(req))return json(res,401,{error:'unauthorized'});
  return json(res,200,{id:uid,role:owner?'owner':'partner'});
