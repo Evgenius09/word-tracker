@@ -1,0 +1,23 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ferro</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>body{font:16px system-ui;background:var(--tg-theme-bg-color,#f3f5f9);color:var(--tg-theme-text-color,#172337);max-width:680px;margin:auto;padding:16px}section{border:1px solid #8885;border-radius:16px;padding:16px;margin:12px 0}button,input,textarea{font:inherit;padding:10px;margin:4px 0;max-width:100%;box-sizing:border-box}textarea{width:100%;height:160px}button{cursor:pointer}label{display:block}</style><h1>Ferro</h1><p id="status" role="status">Подключение…</p><main hidden><section><h2>Семейный бюджет</h2><p id="total"></p><form id="add"><label>Название<input id="name" required maxlength="100"></label><label>Сумма<input id="amount" type="number" min="0.01" max="1000000000" step="0.01" required></label><label>Тип<select id="kind"><option value="expense">Расход</option><option value="goal">Цель</option><option value="income">Доход</option></select></label><button>Добавить</button></form><div id="entries"></div><button id="refresh">Обновить</button></section><section id="owner" hidden><h2>Участники</h2><button id="invite">Создать приглашение</button><input id="code" readonly aria-label="Код приглашения"><div id="members"></div></section></main><section id="join" hidden><h2>Вступить в семью</h2><input id="joinCode" placeholder="Код приглашения"><button id="joinButton">Вступить</button></section><script>
+const tg=window.Telegram?.WebApp,$=id=>document.getElementById(id);
+const status=t=>$('status').textContent=t;
+let revision=0,items=[],busy=false;
+async function api(path,method='GET',body,headers={}){
+ const r=await fetch('/api/'+path,{method,headers:{Authorization:'Telegram '+tg.initData,'Content-Type':'application/json',...headers},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
+ if(!r.ok)throw Error(r.status===409?'Конфликт: обновите бюджет и повторите действие':'HTTP '+r.status);
+ return r.json();
+}
+function render(){
+ $('entries').replaceChildren();let total=0;
+ for(const item of items){const p=document.createElement('p');p.textContent=item.name+' — '+item.amount+' ₽ ('+({expense:'расход',goal:'цель',income:'доход'}[item.kind]||'')+')';$('entries').append(p);if(item.kind==='income')total+=item.amount;if(item.kind==='expense')total-=item.amount}
+ $('total').textContent='Баланс: '+total.toFixed(2)+' ₽';
+}
+async function load(){const r=await api('family');revision=r.revision;items=r.data?.months?.family?.entries||[];render()}
+async function members(){const r=await api('members');$('members').replaceChildren();for(const m of r.members){const b=document.createElement('button');b.textContent='Отозвать доступ '+m.uid;b.onclick=async()=>{if(!confirm('Отозвать доступ?'))return;try{await api('members','DELETE',undefined,{'x-member-id':m.uid});await members()}catch(e){status(e.message)}};$('members').append(b)}}
+async function start(){if(!tg?.initData){status('Откройте приложение через Telegram');return}tg.ready();tg.expand();try{const me=await api('me');$('join').hidden=true;document.querySelector('main').hidden=false;await load();if(me.role==='owner'){$('owner').hidden=false;await members()}status('Подключено')}catch(e){status(e.message);$('join').hidden=false}}
+$('add').onsubmit=async e=>{e.preventDefault();if(busy)return;busy=true;try{const next=[...items,{name:$('name').value.trim(),amount:Number($('amount').value),kind:$('kind').value}];const r=await api('family','PUT',{revision,data:{version:3,months:{family:{entries:next}},settings:{}}});revision=r.revision;items=next;render();e.target.reset();status('Сохранено')}catch(e){status(e.message)}finally{busy=false}};
+$('refresh').onclick=async()=>{if(busy)return;try{await load();status('Обновлено')}catch(e){status(e.message)}};
+$('invite').onclick=async()=>{try{$('code').value=(await api('invite','POST')).code;status('Код действует 24 часа')}catch(e){status(e.message)}};
+$('joinButton').onclick=async()=>{try{await api('join','POST',undefined,{'x-invite-code':$('joinCode').value.trim()});$('joinCode').value='';await start()}catch(e){status(e.message)}};
+start();
+</script></html>
