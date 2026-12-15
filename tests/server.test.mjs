@@ -31,6 +31,14 @@ test('Telegram identity, household isolation and revocation',async()=>{
  assert.equal((await req(101,'family','PUT',{revision:1,data:{version:3,months:{private:{}},settings:{}}})).status,400);
  assert.equal((await req(101,'snapshot','PUT',{revision:0,data:{version:3,months:{private:{}},settings:{}}})).status,200);
  assert.equal((await (await req(103,'snapshot')).json()).revision,0);
+ const goalData=saved=>({version:3,months:{family:{entries:[{name:'Holiday',amount:100,kind:'goal',saved}]}},settings:{}});
+ for(const saved of [-1,101,'50',null])assert.equal((await req(101,'family','PUT',{revision:1,data:goalData(saved)})).status,400);
+ assert.equal((await req(103,'family','PUT',{revision:1,data:goalData(45)})).status,200);
+ assert.deepEqual((await (await req(101,'family')).json()).data,goalData(45));
+ const key=async id=>(await (await req(id,'draft-key')).json());
+ const k1=await key(101),k2=await key(103);
+ assert.deepEqual(await key(101),k1);
+ assert.notDeepEqual(k1,k2);
  const proof='test-secret-'.repeat(4),legacy={version:3,months:{legacy:{}},settings:{}};
  assert.equal((await fetch(url+'/api/snapshot',{method:'PUT',headers:{Authorization:'Bearer '+proof,'Content-Type':'application/json'},body:JSON.stringify({revision:0,data:legacy})})).status,200);
  assert.equal((await req(103,'migrate-legacy','POST',undefined,{'x-legacy-token':proof})).status,403);
