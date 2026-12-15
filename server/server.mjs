@@ -10,6 +10,7 @@ const db=new DatabaseSync(resolve(dir,'tracker.sqlite'));db.exec('PRAGMA journal
 db.exec('CREATE TABLE IF NOT EXISTS scoped_snapshots (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)');
 db.exec("CREATE TABLE IF NOT EXISTS members (uid TEXT PRIMARY KEY, role TEXT NOT NULL); CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
 db.exec("CREATE TABLE IF NOT EXISTS household_members (uid TEXT PRIMARY KEY, household TEXT NOT NULL); CREATE TABLE IF NOT EXISTS household_invites (hash TEXT PRIMARY KEY, household TEXT NOT NULL, expires INTEGER NOT NULL)");
+db.exec('CREATE TABLE IF NOT EXISTS notification_log (uid TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(uid,event))');
 const digest=s=>createHash('sha256').update(s).digest();
 const botToken=process.env.TELEGRAM_BOT_TOKEN||'';
 const allowedIds=new Set((process.env.TELEGRAM_ALLOWED_IDS||'').split(',').map(s=>s.trim()).filter(s=>/^\d+$/.test(s)));
@@ -124,3 +125,27 @@ const payload=JSON.stringify(body.data);
 db.exec('BEGIN IMMEDIATE');try{if(uid&&(!auth(req)||(path==='/api/family'&&!owner&&db.prepare('SELECT household FROM household_members WHERE uid=?').get(uid)?.household!==household))){db.exec('ROLLBACK');return json(res,403,{error:'forbidden'})}const revision=current()?.revision||0;if(revision!==body.revision){db.exec('ROLLBACK');return json(res,409,{error:'conflict',revision})}if(scope==='legacy')db.prepare('INSERT INTO snapshots VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(revision+1,payload);else db.prepare('INSERT INTO scoped_snapshots VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,payload=excluded.payload').run(scope,revision+1,payload);db.exec('COMMIT');return json(res,200,{revision:revision+1})}catch(e){db.exec('ROLLBACK');throw e}
 }catch(e){console.error(e.message);if(!res.headersSent)json(res,500,{error:'internal'});else res.end()}
 });server.listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1');
+
+let notifying=false;
+async function notify(){
+ if(notifying||!botToken)return;notifying=true;
+ try{
+ const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+ for(const row of db.prepare("SELECT scope,payload FROM scoped_snapshots WHERE scope LIKE 'personal:%'").all()){
+ const uid=row.scope.slice(9);
+ if(!allowedIds.has(uid)&&!db.prepare('SELECT uid FROM household_members WHERE uid=?').get(uid))continue;
+ const data=JSON.parse(row.payload);
+ if(data.settings?.['tracker-notifications']!=='1')continue;
+ const month=data.months?.[today.slice(0,7)];if(!month)continue;
+ const events=[];
+ if(Array.isArray(month.expenses)&&month.expenses.some(e=>e&&e.date===today&&Number(e.amount)>Number(e.paid)&&e.type!=='goal'&&e.type!=='limit'))events.push(['payment','Сегодня есть запланированные платежи. Проверь личные финансы в Ferro.']);
+ if(Array.isArray(month.expenses)&&month.expenses.some(e=>e&&e.type==='limit'&&Number(e.paid)>=Number(e.amount)&&Number(e.amount)>0))events.push(['limit','Достигнут месячный лимит расходов. Проверь личные финансы в Ferro.']);
+ for(const [kind,message] of events){
+ const event=(kind==='limit'?today.slice(0,7):today)+':'+kind;
+ if(db.prepare('SELECT 1 FROM notification_log WHERE uid=? AND event=?').get(uid,event))continue;
+ try{const response=await fetch('https://api.telegram.org/bot'+botToken+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:uid,text:message}),signal:AbortSignal.timeout(10000)});if(response.ok&&(await response.json()).ok)db.prepare('INSERT OR IGNORE INTO notification_log VALUES(?,?)').run(uid,event)}catch{console.error('Telegram notification delivery failed')}
+ }
+ }
+ }catch{console.error('Notification scan failed')}finally{notifying=false}
+}
+if(botToken&&process.env.TELEGRAM_NOTIFICATIONS==='1'){setInterval(notify,300000).unref();notify()}
