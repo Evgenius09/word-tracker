@@ -57,11 +57,11 @@ if(limited('all',600,60000)){res.setHeader('Retry-After','60');return json(res,4
 try{
 const path=new URL(req.url,'http://localhost').pathname;
 if(path==='/health'&&req.method==='GET')return json(res,200,{ok:true});
-if(path==='/telegram'&&req.method==='GET'){
+if((path==='/telegram'||path==='/telegram/personal')&&req.method==='GET'){
  res.removeHeader('X-Frame-Options');
  res.setHeader('Content-Security-Policy',"object-src 'none'; base-uri 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org");
  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
- return res.end(readFileSync(new URL('../telegram.html',import.meta.url)));
+ return res.end(readFileSync(new URL(path==='/telegram/personal'?'../index.html':'../telegram.html',import.meta.url)));
 }
 if(path==='/'&&req.method==='GET'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache'});return res.end(readFileSync(new URL('../index.html',import.meta.url)))}
 const raw=req.headers.authorization||'';
