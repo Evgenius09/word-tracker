@@ -16,6 +16,8 @@ test('Telegram identity, household isolation and revocation',async()=>{
  try{
  let ready=false;for(let i=0;i<100;i++){try{ready=(await fetch(url+'/health')).ok}catch{}if(ready)break;await new Promise(r=>setTimeout(r,50))}assert.ok(ready);
  assert.equal((await req(103,'family')).status,401);
+ assert.equal((await fetch(url+'/telegram/personal')).status,200);
+ assert.equal((await fetch(url+'/telegram/personal')).headers.get('x-frame-options'),null);
  assert.equal((await req(101,'me','GET',undefined,{Authorization:'Telegram '+signed(101,1)})).status,401);
  const code=(await (await req(101,'invite','POST')).json()).code;
  assert.equal((await req(103,'join','POST',undefined,{'x-invite-code':code})).status,200);
@@ -29,6 +31,14 @@ test('Telegram identity, household isolation and revocation',async()=>{
  assert.equal((await req(101,'family','PUT',{revision:1,data:{version:3,months:{private:{}},settings:{}}})).status,400);
  assert.equal((await req(101,'snapshot','PUT',{revision:0,data:{version:3,months:{private:{}},settings:{}}})).status,200);
  assert.equal((await (await req(103,'snapshot')).json()).revision,0);
+ const proof='test-secret-'.repeat(4),legacy={version:3,months:{legacy:{}},settings:{}};
+ assert.equal((await fetch(url+'/api/snapshot',{method:'PUT',headers:{Authorization:'Bearer '+proof,'Content-Type':'application/json'},body:JSON.stringify({revision:0,data:legacy})})).status,200);
+ assert.equal((await req(103,'migrate-legacy','POST',undefined,{'x-legacy-token':proof})).status,403);
+ assert.equal((await req(102,'migrate-legacy','POST',undefined,{'x-legacy-token':'wrong'})).status,403);
+ assert.equal((await req(101,'migrate-legacy','POST',undefined,{'x-legacy-token':proof})).status,409);
+ assert.equal((await req(102,'migrate-legacy','POST',undefined,{'x-legacy-token':proof})).status,200);
+ assert.deepEqual((await (await req(102,'snapshot')).json()).data,legacy);
+ assert.deepEqual((await (await fetch(url+'/api/snapshot',{headers:{Authorization:'Bearer '+proof}})).json()).data,legacy);
  assert.equal((await req(102,'members','DELETE',undefined,{'x-member-id':'103'})).status,200);
  assert.equal((await req(103,'family')).status,200);
  assert.equal((await req(101,'members','DELETE',undefined,{'x-member-id':'103'})).status,200);
